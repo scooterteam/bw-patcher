@@ -29,11 +29,12 @@ class Mi6ultraPatcher(LKS32Patcher):
     APP_B_END = 0xF000
 
     SIG_DRIVE_STUB = [0xFF, 0x21, 0x46, 0x31, 0x41, 0x80]
-    DRIVE_STUB_BEQ_BACK = 0x1E
-    SIG_SPORT_MODE5 = [0xFF, 0x20, 0x46, 0x30, 0xE3, 0xE7]
+    DRIVE_STUB_BEQ_SCAN = 0x40
+    SIG_SPORT_MODE5 = [0xFF, 0x20, 0x46, 0x30, None, 0xE7]
     SIG_MSS_PRIMARY = [0x1E, 0x28, 0x16, 0xDA, 0xE8, 0x8B, 0x14, 0x28, 0x11, 0xD2]
     SIG_MSS_SECONDARY = [0x1E, 0x28, 0x06, 0xDA, 0xEE, 0x71]
     SIG_SOFT_OVERSPEED = [0x31, 0x48, 0x00, 0x68, 0x31, 0x4A, 0x90, 0x42, 0x3E, 0xD0]
+    SIG_LOW_PATH = [0xCD, 0x22, 0x42, 0x80]
 
     SPEED_U16_MAX = 0xFF + 0xFF
 
@@ -72,12 +73,43 @@ class Mi6ultraPatcher(LKS32Patcher):
         assert len(post) == 4
         return post
 
+    @staticmethod
+    def _is_thumb_beq(halfword: int) -> bool:
+        return (halfword & 0xFF00) == 0xD000
+
+    @staticmethod
+    def _thumb_beq_target(ofs: int, halfword: int) -> int:
+        imm8 = halfword & 0xFF
+        if imm8 >= 0x80:
+            imm8 -= 0x100
+        return ofs + 4 + (imm8 * 2)
+
+    def _find_drive_stub_force_beq(self, stub: int) -> int:
+        start = max(stub - self.DRIVE_STUB_BEQ_SCAN, self.APP_B_START)
+        for ofs in range(start, stub, 2):
+            hw = int.from_bytes(self.data[ofs:ofs + 2], "little")
+            if not self._is_thumb_beq(hw):
+                continue
+            target = self._thumb_beq_target(ofs, hw)
+            if target == stub:
+                continue
+            if (
+                self.APP_B_START <= target <= len(self.data) - len(self.SIG_LOW_PATH)
+                and list(self.data[target:target + len(self.SIG_LOW_PATH)])
+                == self.SIG_LOW_PATH
+            ):
+                return ofs
+        raise RuntimeError(
+            f"no Thumb beq→low-path (cd224280) found in [{start:#x},{stub:#x}) "
+            f"before drive stub {stub:#x}"
+        )
+
     def _force_high_region_stub(self):
         cached = getattr(self, "_mi6ultra_drive_stub", None)
         if cached is not None:
             return cached, None
         stub = self._find_app_b(self.SIG_DRIVE_STUB)
-        beq_ofs = stub - self.DRIVE_STUB_BEQ_BACK
+        beq_ofs = self._find_drive_stub_force_beq(stub)
         pre = self.data[beq_ofs:beq_ofs + 2]
         post = self.assembly(f"b #{stub - beq_ofs}")
         assert len(post) == 2
